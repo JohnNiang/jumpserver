@@ -1844,11 +1844,69 @@ class AgentBoundaryTests(TestCase):
             self.assertEqual([item['value'] for item in data['filters']['status']['choices']], statuses)
             self.assertEqual(data['search']['param'], 'search')
             self.assertIn('date_created', [field['name'] for field in data['ordering']['fields']])
+            for field in ('asset_name', 'asset_address', 'account_name'):
+                self.assertIn(field, data['actions']['GET'])
             self.assertNotIn('capability', data['actions']['GET'])
         self.assertIn('kind', data['filters'])
         self.assertIn('session_id', data['filters'])
         self.assertEqual([item['value'] for item in data['filters']['kind']['choices']], AgentActionKind.values)
         self.assertEqual(set(AgentActionKind.values), service.ACTION_KINDS | {'connect_asset'})
+
+    def test_audit_targets_resolve_names_without_management_permissions(self):
+        from terminal.api.agent import AgentAuditAPI
+        asset, account, _ = self.handoff_asset()
+        expected = {
+            'asset_name': asset.name, 'asset_address': asset.address, 'account_name': account.name,
+        }
+        self.assertFalse(self.auditor.has_perm('accounts.view_account'))
+        with self.assertNumQueries(2):
+            displays = AgentAuditAPI.target_displays([self.session, self.action])
+        self.assertEqual(displays[self.session.pk], expected)
+        for kind, item in (('sessions', self.session), ('actions', self.action)):
+            for data in (
+                self.audit_api(kind)['results'][0],
+                self.audit_api(kind, object_id=item.pk),
+            ):
+                self.assertEqual({key: data[key] for key in expected}, expected)
+                self.assertEqual(data['account'], str(account.pk))
+                self.assertEqual(data['asset_id'], str(asset.pk))
+
+    def test_audit_targets_do_not_resolve_other_organizations_or_assets(self):
+        from accounts.models import Account
+        from assets.models import Asset
+        asset, account, _ = self.handoff_asset()
+        other_org = Organization.objects.create(name='Agent target other organization')
+        with tmp_to_org(other_org):
+            foreign = Asset.objects.create(name='Foreign asset', address='192.0.2.3', platform=asset.platform)
+            foreign_account = Account.objects.create(name='Foreign account', username='root', asset=foreign)
+        for asset_id, account_id, expected_asset in (
+            (foreign.pk, foreign_account.pk, ''),
+            (asset.pk, foreign_account.pk, asset.name),
+            (foreign.pk, account.pk, ''),
+        ):
+            self.session.requested.update(asset_id=str(asset_id), account=str(account_id))
+            self.session.save(update_fields=['requested'])
+            data = self.audit_api('sessions')['results'][0]
+            self.assertEqual(data['asset_name'], expected_asset)
+            self.assertEqual(data['account_name'], '')
+
+    def test_audit_targets_handle_virtual_accounts_and_missing_entities(self):
+        from accounts.const import AliasAccount
+        from terminal.models import Session
+        self.session.requested['account'] = AliasAccount.INPUT.value
+        self.session.save(update_fields=['requested'])
+        with override('zh'):
+            data = self.audit_api('sessions')['results'][0]
+            self.assertEqual(data['account_name'], str(AliasAccount.INPUT.label))
+        self.session.requested['account'] = str(uuid.uuid4())
+        self.session.terminal_session = Session.objects.create(
+            asset='Archived asset', asset_id=self.session.requested['asset_id'],
+            account='Archived account', account_id=self.session.requested['account'],
+        )
+        self.session.save(update_fields=['requested', 'terminal_session'])
+        data = self.audit_api('sessions')['results'][0]
+        self.assertEqual((data['asset_name'], data['account_name']), ('Archived asset', 'Archived account'))
+        self.assertEqual(data['asset_address'], '')
 
     def test_audit_labels_follow_the_language_without_changing_enum_values(self):
         from terminal.api.agent import AgentAuditAPI

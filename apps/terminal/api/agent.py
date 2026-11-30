@@ -12,6 +12,7 @@ from rest_framework.views import APIView
 
 from common.drf.filters import DatetimeRangeFilterBackend, RewriteOrderingFilter, SearchFilter
 from common.permissions import IsValidUser
+from common.utils import is_uuid
 from orgs.utils import tmp_to_org, tmp_to_root_org
 from rbac.permissions import RBACPermission
 from terminal import agent_queries
@@ -417,9 +418,10 @@ class AgentAuditAPI(GenericAPIView):
     def get_queryset(self):
         model = AgentSession if self.kind == 'sessions' else AgentAction
         path = 'requested' if self.kind == 'sessions' else 'session__requested'
-        queryset = service.audit_queryset(self.request.user, model).select_related('application')
-        if self.kind == 'actions':
-            queryset = queryset.select_related('session')
+        queryset = service.audit_queryset(self.request.user, model).select_related(
+            'application',
+            'terminal_session' if self.kind == 'sessions' else 'session__terminal_session',
+        )
         return queryset.annotate(
             client_id=F('application__client_id'),
             **{field: Cast(KeyTextTransform(field, path), CharField())
@@ -439,7 +441,7 @@ class AgentAuditAPI(GenericAPIView):
         if object_id:
             item = get_object_or_404(queryset, pk=object_id)
             service.record_audit_read(item)
-            result = self.serialize(item)
+            result = self.serialize(item, self.target_displays([item]))
             if isinstance(item, AgentAction):
                 result['request'] = item.request
                 try:
@@ -462,7 +464,8 @@ class AgentAuditAPI(GenericAPIView):
                 raise ValidationError('Invalid audit offset') from exc
             queryset = self.filter_queryset(queryset)
             page = self.paginate_queryset(queryset)
-            response = self.get_paginated_response([self.serialize(item) for item in page])
+            displays = self.target_displays(page)
+            response = self.get_paginated_response([self.serialize(item, displays) for item in page])
             response.data['next_offset'] = (
                 self.paginator.offset + self.paginator.limit if response.data['next'] else None
             )
@@ -473,7 +476,53 @@ class AgentAuditAPI(GenericAPIView):
         return response
 
     @staticmethod
-    def serialize(item):
+    def target_displays(items):
+        from accounts.const import AliasAccount
+        from accounts.models import Account
+        from assets.models import Asset
+
+        parents = {}
+        for item in items:
+            parent = item if isinstance(item, AgentSession) else item.session
+            parents[parent.pk] = parent
+        org_ids = {str(parent.org_id) for parent in parents.values()}
+        asset_ids = {parent.requested.get('asset_id') for parent in parents.values()}
+        account_ids = {parent.requested.get('account') for parent in parents.values()}
+        asset_ids = {value for value in asset_ids if is_uuid(value)}
+        account_ids = {value for value in account_ids if is_uuid(value)}
+        # Resolve only display fields for this page; auditors need no account
+        # management permissions, and credentials must never be loaded here.
+        with tmp_to_root_org():
+            assets = {
+                (org_id, str(pk)): (name, address)
+                for org_id, pk, name, address in Asset.objects.filter(
+                    org_id__in=org_ids, pk__in=asset_ids,
+                ).values_list('org_id', 'id', 'name', 'address')
+            }
+            accounts = {
+                (org_id, str(asset_id), str(pk)): name
+                for org_id, asset_id, pk, name in Account.objects.filter(
+                    org_id__in=org_ids, asset_id__in=asset_ids, pk__in=account_ids,
+                ).values_list('org_id', 'asset_id', 'id', 'name')
+            }
+        aliases = dict(AliasAccount.virtual_choices())
+        displays = {}
+        for parent in parents.values():
+            org_id = str(parent.org_id)
+            asset_id, account = parent.requested.get('asset_id'), parent.requested.get('account')
+            terminal = parent.terminal_session
+            asset_name, address = assets.get((org_id, asset_id), ('', ''))
+            account_name = accounts.get((org_id, asset_id, account), '')
+            displays[parent.pk] = {
+                'asset_name': asset_name or (terminal.asset if terminal else ''),
+                'asset_address': address,
+                'account_name': account_name or str(aliases.get(account, ''))
+                or (terminal.account if terminal else ''),
+            }
+        return displays
+
+    @staticmethod
+    def serialize(item, displays=None):
         parent = item if isinstance(item, AgentSession) else item.session
         statuses = AgentSessionStatus if isinstance(item, AgentSession) else AgentActionStatus
         context = {
@@ -481,6 +530,10 @@ class AgentAuditAPI(GenericAPIView):
             'asset_id': parent.requested.get('asset_id'),
             'account': parent.requested.get('account'),
             'protocol': parent.requested.get('protocol'),
+            'asset_name': '',
+            'asset_address': '',
+            'account_name': '',
+            **(displays or {}).get(parent.pk, {}),
             'status_display': str(dict(statuses.choices).get(item.status, item.status)),
         }
         if isinstance(item, AgentAction):
