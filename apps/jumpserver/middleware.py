@@ -48,19 +48,23 @@ class DemoMiddleware:
     DEMO_MODE_ENABLED = os.environ.get("DEMO_MODE", "") in ("1", "ok", "True")
     SAFE_URL_PATTERN = re.compile(
         r'^/users/login|'
-        r'^/api/terminal/v1/.*|'
-        r'^/api/terminal/.*|'
+        r'^/core/auth/login|'
+        r'^/api/terminal/|'
+        r'^/api/v1/terminal/|'
         r'^/api/users/v1/auth/|'
-        r'^/api/users/v1/profile/'
+        r'^/api/v1/authentication/|'
+        r'^/api/users/v1/profile/|'
+        r'^/api/v1/users/profile/|'
+        r'^/api/v1/users/connection-token/'
     )
-    SAFE_METHOD = ("GET", "HEAD")
+    SAFE_METHOD = ("GET", "HEAD", "OPTIONS")
 
     def __init__(self, get_response):
         self.get_response = get_response
 
-        if self.DEMO_MODE_ENABLED:
-            print("Demo mode enabled, reject unsafe method and url")
+        if not self.DEMO_MODE_ENABLED:
             raise MiddlewareNotUsed
+        print("Demo mode enabled, reject unsafe method and url")
 
     def __call__(self, request):
         if self.DEMO_MODE_ENABLED and request.method not in self.SAFE_METHOD \
