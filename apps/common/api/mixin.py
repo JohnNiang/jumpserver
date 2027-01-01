@@ -7,9 +7,10 @@ from itertools import chain
 from typing import Any, Callable
 
 from django.conf import settings
-from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, MultipleObjectsReturned
 from django.db import models
 from django.db.models.signals import m2m_changed
+from django.http import Http404
 from rest_framework.generics import get_object_or_404
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -117,7 +118,10 @@ class QuerySetMixin:
             return super().get_object()
 
         queryset = self.filter_queryset(queryset)
-        obj = get_object_or_404(queryset, **{self.slug_field: pk})
+        try:
+            obj = get_object_or_404(queryset, **{self.slug_field: pk})
+        except MultipleObjectsReturned:
+            raise Http404
         self.check_object_permissions(self.request, obj)
         return obj
 
